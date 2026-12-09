@@ -1,7 +1,7 @@
 {
   "name": "wexample/symfony-remote-market-broker-kraken",
   "description": "Kraken for symfony-remote-market-broker: a spot account's worth, fills and fees read with its key, its markets — cryptos and tokenised shares — and their prices read without",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "library",
   "license": "MIT",
   "autoload": {
