@@ -247,8 +247,7 @@ class KrakenBroker implements AccountBalanceReaderInterface, FillReaderInterface
         if (! $this->isConfigured()) {
             throw new BrokerNotConfiguredException('Kraken is not configured: an API key and its private key are needed to read the account.');
         }
-        // Ever greater from a request to the next: the time, in microseconds.
-        $body = ['nonce' => (string) (int) (microtime(true) * 1_000_000)] + $body;
+        $body = ['nonce' => self::nonce()] + $body;
         $text = http_build_query($body);
         $signature = hash_hmac('sha512', $path.hash('sha256', $body['nonce'].$text, true), (string) base64_decode((string) $this->apiSecret, true), true);
 
@@ -282,6 +281,18 @@ class KrakenBroker implements AccountBalanceReaderInterface, FillReaderInterface
         }
 
         return $answer['result'] ?? [];
+    }
+
+    /**
+     * Ever greater from a request to the next, and above any nonce the same key was sent before: the time
+     * in nanoseconds — Kraken keeps a key's greatest; one sent in nanoseconds by another client made every
+     * one in microseconds too small, and the account unread for days (09/12/2026).
+     */
+    private static function nonce(): string
+    {
+        [$fraction, $seconds] = explode(' ', microtime());
+
+        return $seconds.substr($fraction, 2, 6).'000';
     }
 
     private function isConfigured(): bool
