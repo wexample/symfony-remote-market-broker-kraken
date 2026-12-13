@@ -2,6 +2,11 @@
 
 namespace Wexample\SymfonyRemoteMarketBrokerKraken\Service;
 
+use Wexample\SymfonyRemoteMarketBroker\Class\BrokerCapabilities;
+use Wexample\SymfonyRemoteMarketBroker\Enum\MarginMode;
+use Wexample\SymfonyRemoteMarketBroker\Enum\OrderType;
+use Wexample\SymfonyRemoteMarketBroker\Enum\PositionMode;
+use Wexample\SymfonyRemoteMarketBroker\Interface\CapabilityReaderInterface;
 use DateTimeImmutable;
 use DateTimeInterface;
 use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
@@ -41,7 +46,7 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
  * A private request is a POST carrying a nonce, signed with the key's private
  * key: HMAC-SHA512 of the path and the SHA-256 of the nonce and the body.
  */
-class KrakenBroker implements AccountBalanceReaderInterface, FillReaderInterface, FeeReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
+class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, FillReaderInterface, FeeReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
 {
     public const string DEFAULT_URL = 'https://api.kraken.com';
 
@@ -95,6 +100,20 @@ class KrakenBroker implements AccountBalanceReaderInterface, FillReaderInterface
     public function getLabel(): string
     {
         return 'Kraken account';
+    }
+
+    /**
+     * Spot alone, bought outright: nothing sold short, nothing lent.
+     */
+    public function readCapabilities(): BrokerCapabilities
+    {
+        return new BrokerCapabilities(
+            canShort: false,
+            positionModes: [PositionMode::Net],
+            maxLeverage: 1,
+            marginModes: [MarginMode::Cash],
+            orderTypes: [OrderType::Market, OrderType::Limit, OrderType::StopMarket, OrderType::StopLimit],
+        );
     }
 
     public function checkStatus(): RemoteStatus
