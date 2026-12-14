@@ -14,6 +14,7 @@ use Wexample\SymfonyRemoteMarketBroker\Class\AccountTransfer;
 use Wexample\SymfonyRemoteMarketBroker\Class\BrokerCapabilities;
 use Wexample\SymfonyRemoteMarketBroker\Class\BrokerFees;
 use Wexample\SymfonyRemoteMarketBroker\Class\ListedMarket;
+use Wexample\SymfonyRemoteMarketBroker\Class\MarketCandle;
 use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarginMode;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
@@ -24,6 +25,7 @@ use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerNotConfiguredException;
 use Wexample\SymfonyRemoteMarketBroker\Helper\DecimalHelper;
 use Wexample\SymfonyRemoteMarketBroker\Interface\AccountBalanceReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\CandleReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\CapabilityReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FeeReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FillReaderInterface;
@@ -35,7 +37,8 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\TransferReaderInterface;
  * A Kraken spot account. Its markets and their prices are public and read
  * without a key: its cryptos, and its tokenised shares and funds (`NVDAx/USD`),
  * each named as its websocket names it (`XBT/USD`), its base and quote as
- * everyone else writes them (`BTC`, `DOGE`).
+ * everyone else writes them (`BTC`, `DOGE`). Their bars too, of its last 720
+ * of a width only.
  *
  * With a key, the account is read: its worth is Kraken's own equivalent
  * balance in dollars (`TradeBalance`), every asset it holds at Kraken's
@@ -50,7 +53,7 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\TransferReaderInterface;
  * A private request is a POST carrying a nonce, signed with the key's private
  * key: HMAC-SHA512 of the path and the SHA-256 of the nonce and the body.
  */
-class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
+class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, CandleReaderInterface, MarketListReaderInterface, RemoteInterface
 {
     public const string DEFAULT_URL = 'https://api.kraken.com';
 
@@ -85,6 +88,12 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
 
     /** The ledger's entries that cross the account's edge, asked together. */
     private const string TRANSFER_TYPES = 'deposit,withdrawal';
+
+    /** Each width of a bar, in seconds, and the interval Kraken asks it by, in minutes. */
+    private const array INTERVALS = [60 => 1, 300 => 5, 900 => 15, 3600 => 60, 14400 => 240, 86400 => 1440, 604800 => 10080];
+
+    /** What each of the values of a bar Kraken answers is, in its order. */
+    private const array CANDLE_FIELDS = ['time', 'open', 'high', 'low', 'close', 'vwap', 'volume', 'count'];
 
     public function __construct(
         private readonly ?HttpClientInterface $httpClient = null,
@@ -282,15 +291,61 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
 
     public function readPrice(string $symbol): string
     {
-        // Asked by the pair's websocket name or its other one: `XBT/USD`, `XBTUSD`.
-        [$base] = explode('/', $symbol);
-        $query = ['pair' => str_replace('/', '', $symbol)];
-        if (str_contains($symbol, '/') && 1 === preg_match(self::TOKENISED_BASE, $base)) {
-            $query['asset_class'] = self::TOKENISED_CLASS;
-        }
-        $ticker = current($this->public('/0/public/Ticker', $query));
+        $ticker = current($this->public('/0/public/Ticker', $this->pairQuery($symbol)));
 
         return (string) ($ticker['c'][0] ?? throw new BrokerException(sprintf('Kraken has no market %s.', $symbol)));
+    }
+
+    /**
+     * The market's bars (`OHLC`), public: asked from `from` on, at the
+     * interval in minutes its width is — none for the widths outside
+     * `SECONDS`, though Kraken has 30 minutes and 15 days too —, kept those
+     * opened in [from, to]. Its volume is in the base asset; its average price
+     * (`vwap`) and its trades' count are in its `data`.
+     *
+     * Kraken keeps only the last 720 bars of a width, whatever is asked, plus
+     * the one still open: twelve hours of minutes, five days of five minutes,
+     * a month of hours, two years of days. A window older than that comes back
+     * short, or empty.
+     */
+    public function readCandles(
+        string $symbol,
+        int $seconds,
+        DateTimeInterface $from,
+        ?DateTimeInterface $to = null
+    ): array {
+        $interval = self::INTERVALS[$seconds] ?? throw new BrokerException(sprintf('Kraken has no bars %d seconds wide.', $seconds));
+        $result = $this->public('/0/public/OHLC', $this->pairQuery($symbol) + [
+            'interval' => $interval,
+            // Those that open at `since` or after.
+            'since' => $from->getTimestamp(),
+        ]);
+        // By the pair's own name (`XXBTZUSD`), beside the cursor.
+        unset($result['last']);
+        $rows = current($result) ?: [];
+
+        $first = (float) $from->format('U.u');
+        $last = null === $to ? INF : (float) $to->format('U.u');
+        $candles = [];
+        foreach ($rows as $row) {
+            $bar = array_combine(self::CANDLE_FIELDS, array_slice(array_pad($row, 8, null), 0, 8));
+            if ($bar['time'] < $first || $bar['time'] > $last) {
+                continue;
+            }
+            $candles[] = new MarketCandle(
+                new DateTimeImmutable('@'.(int) $bar['time']),
+                $seconds,
+                (string) $bar['open'],
+                (string) $bar['high'],
+                (string) $bar['low'],
+                (string) $bar['close'],
+                null === $bar['volume'] ? null : (string) $bar['volume'],
+                $bar,
+            );
+        }
+        usort($candles, static fn (MarketCandle $first, MarketCandle $second): int => $first->openedAt <=> $second->openedAt);
+
+        return $candles;
     }
 
     public function readMarkets(): array
@@ -319,6 +374,25 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
         }
 
         return $markets;
+    }
+
+    /**
+     * How a market is asked by on its public endpoints: by its websocket name
+     * or its other one (`XBT/USD`, `XBTUSD`), its slash taken out; a
+     * tokenised share by its class too (`AAPLx/USD`), without which Kraken
+     * does not find it.
+     *
+     * @return array<string, string>
+     */
+    private function pairQuery(string $symbol): array
+    {
+        [$base] = explode('/', $symbol);
+        $query = ['pair' => str_replace('/', '', $symbol)];
+        if (str_contains($symbol, '/') && 1 === preg_match(self::TOKENISED_BASE, $base)) {
+            $query['asset_class'] = self::TOKENISED_CLASS;
+        }
+
+        return $query;
     }
 
     /**

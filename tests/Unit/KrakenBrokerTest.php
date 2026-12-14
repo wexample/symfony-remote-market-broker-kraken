@@ -131,6 +131,48 @@ class KrakenBrokerTest extends TestCase
         $this->assertStringContainsString('asset_class=tokenized_asset', $this->requests[1]['url']);
     }
 
+    public function testCandlesAreItsBarsOfTheWindowOldestFirstAskedByTheIntervalInMinutes(): void
+    {
+        $bar = static fn (int $time, string $close): array => [$time, '66941.2', '66970.7', '66496.0', $close, '66704.7', '192.50737092', 10280];
+        $candles = $this->broker([
+            ['XXBTZUSD' => [$bar(1794657600, '1'), $bar(1794661200, '66786.2'), $bar(1794664800, '66800.0'), $bar(1794668400, '2')], 'last' => 1794664800],
+        ], '', '')->readCandles('XBT/USD', 3600, new DateTimeImmutable('@1794661200'), new DateTimeImmutable('@1794664800'));
+
+        $this->assertCount(2, $candles);
+        $this->assertSame(['2026-11-14 13:00:00', 3600, '66941.2', '66970.7', '66496.0', '66786.2', '192.50737092'], [$candles[0]->openedAt->format('Y-m-d H:i:s'), $candles[0]->seconds, $candles[0]->open, $candles[0]->high, $candles[0]->low, $candles[0]->close, $candles[0]->volume]);
+        $this->assertSame(['66704.7', 10280], [$candles[0]->data['vwap'], $candles[0]->data['count']]);
+        $this->assertSame('66800.0', $candles[1]->close);
+        $this->assertStringEndsWith('/0/public/OHLC?pair=XBTUSD&interval=60&since=1794661200', $this->requests[0]['url']);
+    }
+
+    public function testCandlesOfATokenisedShareAreAskedByItsClassToThePresent(): void
+    {
+        $candles = $this->broker([
+            ['AAPLx/USD' => [[1797206400, '339.39', '339.70', '339.30', '339.53', '339.49', '651.884425', 173]], 'last' => 1797120000],
+        ], '', '')->readCandles('AAPLx/USD', 86400, new DateTimeImmutable('@1797120000'));
+
+        $this->assertCount(1, $candles);
+        $this->assertSame(86400, $candles[0]->seconds);
+        $this->assertStringContainsString('pair=AAPLxUSD&asset_class=tokenized_asset&interval=1440', $this->requests[0]['url']);
+    }
+
+    public function testEachWidthOfBarsIsAskedByItsIntervalAndNoOther(): void
+    {
+        $answers = array_fill(0, 7, ['XXBTZUSD' => [], 'last' => 0]);
+        $broker = $this->broker($answers, '', '');
+        foreach ([60, 300, 900, 3600, 14400, 86400, 604800] as $seconds) {
+            $this->assertSame([], $broker->readCandles('XBT/USD', $seconds, new DateTimeImmutable('@1797120000')));
+        }
+        $this->assertSame(['1', '5', '15', '60', '240', '1440', '10080'], array_map(static function (array $request): string {
+            parse_str((string) parse_url($request['url'], PHP_URL_QUERY), $query);
+
+            return $query['interval'];
+        }, $this->requests));
+
+        $this->expectException(BrokerException::class);
+        $broker->readCandles('XBT/USD', 1800, new DateTimeImmutable('@1797120000'));
+    }
+
     public function testItsMarketsAreItsCryptosAndItsTokenisedSharesNamedAsEveryoneWritesThem(): void
     {
         $markets = $this->broker([
