@@ -9,6 +9,7 @@ use Symfony\Component\HttpClient\Response\MockResponse;
 use Wexample\PhpRemote\Enum\RemoteState;
 use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
+use Wexample\SymfonyRemoteMarketBroker\Enum\TransferDirection;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerNotConfiguredException;
 use Wexample\SymfonyRemoteMarketBrokerKraken\Service\KrakenBroker;
@@ -62,6 +63,42 @@ class KrakenBrokerTest extends TestCase
         $this->assertSame(['OLD', FillSide::Sell, 'XXBTZUSD', '0.06', 'O1'], [$fills[0]->externalId, $fills[0]->side, $fills[0]->symbol, $fills[0]->fee, $fills[0]->orderId]);
         $this->assertSame('2025-12-05 16:00:00.500', $fills[1]->dateExecuted->format('Y-m-d H:i:s.v'));
         $this->assertStringContainsString('ofs=50', $this->requests[1]['body']);
+    }
+
+    public function testTransfersAreTheLedgersDepositsAndWithdrawalsPageAfterPageOldestFirst(): void
+    {
+        $entry = static fn (string $refid, float $time, string $type, string $asset, string $amount, string $fee): array => ['refid' => $refid, 'time' => $time, 'type' => $type, 'subtype' => '', 'aclass' => 'currency', 'asset' => $asset, 'amount' => $amount, 'fee' => $fee, 'balance' => '0'];
+        $transfers = [...$this->broker([
+            ['ledger' => [
+                'L3' => $entry('FT3', 1764990000.25, 'withdrawal', 'USDC', '-250.00000000', '1.00000000'),
+                'L2' => $entry('FT2', 1764950000.0, 'deposit', 'XXBT', '0.0100000000', '0.0000000000'),
+            ], 'count' => null, 'cursor' => ['next' => 'NEXT']],
+            ['ledger' => ['L1' => $entry('FT1', 1764900000.0, 'deposit', 'ZEUR', '500.0000', '0.0000')], 'count' => null, 'cursor' => null],
+            ['ZEUR' => ['altname' => 'EUR'], 'XXBT' => ['altname' => 'XBT'], 'USDC' => ['altname' => 'USDC']],
+        ])->readTransfers(new DateTimeImmutable('@1764800000'))];
+
+        $this->assertSame(['L1', 'L2', 'L3'], array_map(static fn ($transfer): string => $transfer->externalId, $transfers));
+        $this->assertSame([TransferDirection::In, '500.0000', 'EUR', '0.0000'], [$transfers[0]->direction, $transfers[0]->amount, $transfers[0]->currencyCode, $transfers[0]->fee]);
+        $this->assertSame('BTC', $transfers[1]->currencyCode);
+        $this->assertSame([TransferDirection::Out, '250.00000000', 'USDC', '1.00000000', 'FT3'], [$transfers[2]->direction, $transfers[2]->amount, $transfers[2]->currencyCode, $transfers[2]->fee, $transfers[2]->data['refid']]);
+        $this->assertSame('2025-12-06 03:00:00.250', $transfers[2]->occurredAt->format('Y-m-d H:i:s.v'));
+        $this->assertNull($transfers[2]->txId);
+        $this->assertSame('https://api.kraken.com/0/private/Ledgers', $this->requests[0]['url']);
+        $this->assertStringContainsString('type=deposit%2Cwithdrawal&start=1764799999&with_cursor=true', $this->requests[0]['body']);
+        $this->assertStringContainsString('cursor=NEXT', $this->requests[1]['body']);
+        $this->assertSame('https://api.kraken.com/0/public/Assets', $this->requests[2]['url']);
+    }
+
+    public function testAWithdrawalBookedBackAndAnEntryOutOfTheRangeAreNoTransfer(): void
+    {
+        $entry = static fn (float $time, string $amount): array => ['refid' => 'FT1', 'time' => $time, 'type' => 'withdrawal', 'subtype' => '', 'aclass' => 'currency', 'asset' => 'USDC', 'amount' => $amount, 'fee' => '0', 'balance' => '0'];
+        $transfers = [...$this->broker([
+            ['ledger' => ['L2' => $entry(1764900060.0, '100.00'), 'L1' => $entry(1764900000.0, '-100.00'), 'L0' => ['refid' => 'FT0'] + $entry(1764799999.5, '-5.00')]],
+        ])->readTransfers(new DateTimeImmutable('@1764800000'), new DateTimeImmutable('@1764990000'))];
+
+        $this->assertSame([], $transfers);
+        $this->assertCount(1, $this->requests);
+        $this->assertStringContainsString('end=1764990000', $this->requests[0]['body']);
     }
 
     public function testFeesAreTheAccountsTierInPercentAndThePublishedOneWithoutAKey(): void

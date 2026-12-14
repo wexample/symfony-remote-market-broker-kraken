@@ -10,6 +10,7 @@ use Wexample\PhpRemote\Class\RemoteStatus;
 use Wexample\PhpRemote\Interface\RemoteInterface;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountBalance;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountFill;
+use Wexample\SymfonyRemoteMarketBroker\Class\AccountTransfer;
 use Wexample\SymfonyRemoteMarketBroker\Class\BrokerCapabilities;
 use Wexample\SymfonyRemoteMarketBroker\Class\BrokerFees;
 use Wexample\SymfonyRemoteMarketBroker\Class\ListedMarket;
@@ -18,6 +19,7 @@ use Wexample\SymfonyRemoteMarketBroker\Enum\MarginMode;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
 use Wexample\SymfonyRemoteMarketBroker\Enum\OrderType;
 use Wexample\SymfonyRemoteMarketBroker\Enum\PositionMode;
+use Wexample\SymfonyRemoteMarketBroker\Enum\TransferDirection;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerNotConfiguredException;
 use Wexample\SymfonyRemoteMarketBroker\Helper\DecimalHelper;
@@ -27,6 +29,7 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\FeeReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FillReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\MarketListReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\TransferReaderInterface;
 
 /**
  * A Kraken spot account. Its markets and their prices are public and read
@@ -37,7 +40,8 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
  * With a key, the account is read: its worth is Kraken's own equivalent
  * balance in dollars (`TradeBalance`), every asset it holds at Kraken's
  * prices; what is free is its dollars. Its fills are its trades' history, a
- * page after another. Its fees are the account's own tier on a pair
+ * page after another; its transfers, the deposits and withdrawals of its
+ * ledger. Its fees are the account's own tier on a pair
  * (`TradeVolume`), read on a crypto — its API lists no schedule of their own
  * for tokenised shares —; without a key, Kraken's published first tier.
  *
@@ -46,7 +50,7 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
  * A private request is a POST carrying a nonce, signed with the key's private
  * key: HMAC-SHA512 of the path and the SHA-256 of the nonce and the body.
  */
-class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, FillReaderInterface, FeeReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
+class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
 {
     public const string DEFAULT_URL = 'https://api.kraken.com';
 
@@ -78,6 +82,9 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
 
     /** The trades a page of the history holds. */
     private const int FILLS_PAGE = 50;
+
+    /** The ledger's entries that cross the account's edge, asked together. */
+    private const string TRANSFER_TYPES = 'deposit,withdrawal';
 
     public function __construct(
         private readonly ?HttpClientInterface $httpClient = null,
@@ -175,6 +182,86 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
         return $fills;
     }
 
+    /**
+     * The ledger's deposits and withdrawals (`Ledgers`), fifty entries a page,
+     * followed by its cursor — the offset it was read by before is
+     * deprecated —; its asset named as everyone else writes it (`ZEUR` is
+     * `EUR`, `XXBT` is `BTC`), by the public list of its assets.
+     *
+     * Its amount is the entry's without its sign, which tells which way it
+     * went; its fee, the entry's own, booked beside it. Entries of one `refid` and asset that
+     * cancel out — a withdrawal refused and booked back — are left out: the
+     * ledger's documentation does not describe such a pair, but it moved
+     * nothing.
+     *
+     * Its `transfer` entries are not read. Most move money inside the account:
+     * between its spot and its staking or Earn balances (`spottostaking`,
+     * `stakingfromspot`, Earn's allocations), which its `Balance` lists as
+     * `.S`, `.M`, `.F` or `.B` assets. The few that leave it — to its futures
+     * wallet (`spottofutures`), to another Kraken account
+     * (`useraccounttransfer`, `transferpeertopeer`) — are not read either, for
+     * now. Nor a trade, a margin entry, a reward or a dividend: money made,
+     * not brought.
+     *
+     * No chain transaction nor address: they are in `DepositStatus` and
+     * `WithdrawStatus`, deprecated and of recent ones only, whose `refid` is
+     * not documented as the ledger's.
+     */
+    public function readTransfers(
+        DateTimeInterface $from,
+        ?DateTimeInterface $to = null
+    ): iterable {
+        $entries = [];
+        $cursor = null;
+        do {
+            $page = $this->signed('/0/private/Ledgers', array_filter([
+                'type' => self::TRANSFER_TYPES,
+                // `start` is exclusive, `end` inclusive.
+                'start' => $from->getTimestamp() - 1,
+                'end' => $to?->getTimestamp(),
+                'with_cursor' => 'true',
+                'cursor' => $cursor,
+            ], static fn (mixed $value): bool => null !== $value));
+            foreach ($page['ledger'] ?? [] as $id => $entry) {
+                $entries[(string) $id] = $entry;
+            }
+            $cursor = $page['cursor']['next'] ?? null;
+        } while (null !== $cursor && '' !== $cursor);
+
+        $first = (float) $from->format('U.u');
+        $last = null === $to ? INF : (float) $to->format('U.u');
+        $entries = array_filter($entries, static fn (array $entry): bool => (float) $entry['time'] >= $first && (float) $entry['time'] <= $last);
+        $key = static fn (array $entry): string => $entry['refid'].' '.$entry['asset'];
+        $net = [];
+        foreach ($entries as $entry) {
+            $net[$key($entry)] = ($net[$key($entry)] ?? 0.0) + (float) $entry['amount'];
+        }
+        $entries = array_filter($entries, static fn (array $entry): bool => 0.0 !== $net[$key($entry)]);
+        if (! $entries) {
+            return [];
+        }
+
+        $codes = $this->assetCodes();
+        $transfers = [];
+        foreach ($entries as $id => $entry) {
+            $amount = (string) $entry['amount'];
+            $transfers[] = new AccountTransfer(
+                (string) $id,
+                str_starts_with($amount, '-') ? TransferDirection::Out : TransferDirection::In,
+                ltrim($amount, '-'),
+                $codes[$entry['asset']] ?? self::RENAMED[$entry['asset']] ?? (string) $entry['asset'],
+                DateTimeImmutable::createFromFormat('U.u', sprintf('%.6F', (float) $entry['time'])),
+                (string) ($entry['fee'] ?? '0'),
+                null,
+                null,
+                $entry,
+            );
+        }
+        usort($transfers, static fn (AccountTransfer $first, AccountTransfer $second): int => $first->occurredAt <=> $second->occurredAt);
+
+        return $transfers;
+    }
+
     public function readFees(MarketKind $kind): BrokerFees
     {
         if (! in_array($kind->value, self::FEE_KINDS, true)) {
@@ -232,6 +319,23 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
         }
 
         return $markets;
+    }
+
+    /**
+     * Each asset's Kraken name and what everyone else calls it: its own
+     * other name (`ZUSD` is `USD`, `XXBT` is `XBT`), renamed as elsewhere.
+     *
+     * @return array<string, string>
+     */
+    private function assetCodes(): array
+    {
+        $codes = [];
+        foreach ($this->public('/0/public/Assets') as $name => $asset) {
+            $code = (string) ($asset['altname'] ?? $name);
+            $codes[(string) $name] = self::RENAMED[$code] ?? $code;
+        }
+
+        return $codes;
     }
 
     /**
