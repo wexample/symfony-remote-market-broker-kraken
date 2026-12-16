@@ -1,7 +1,7 @@
 {
   "name": "wexample/symfony-remote-market-broker-kraken",
   "description": "Kraken for symfony-remote-market-broker: a spot account's worth, fills and fees read with its key, its markets — cryptos and tokenised shares — and their prices read without",
-  "version": "6.0.1",
+  "version": "6.0.2",
   "type": "library",
   "license": "MIT",
   "autoload": {
@@ -23,7 +23,7 @@
   "require": {
     "php": ">=8.5",
     "symfony/http-client": ">=7.0",
-    "wexample/symfony-helpers": ">=19.3.0",
+    "wexample/symfony-helpers": ">=20.0.0",
     "wexample/symfony-remote": ">=2.4.0",
     "wexample/symfony-remote-market-broker": ">=2.5.0"
   },
