@@ -3,12 +3,15 @@
 namespace Wexample\SymfonyRemoteMarketBrokerKraken\Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
-use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Wexample\PhpApi\Common\ClientOptions;
+use Wexample\SymfonyRemote\Tests\Traits\TestCase\RemoteTestCaseTrait;
 use Wexample\SymfonyRemoteMarketBrokerKraken\DependencyInjection\WexampleSymfonyRemoteMarketBrokerKrakenExtension;
 use Wexample\SymfonyRemoteMarketBrokerKraken\Service\KrakenBroker;
 
 class ExtensionTest extends TestCase
 {
+    use RemoteTestCaseTrait;
+
     private const array VARIABLES = ['KRAKEN_API_KEY', 'KRAKEN_API_SECRET'];
 
     /** @var array<string, string|false> what the machine holds, given back after the test */
@@ -47,14 +50,16 @@ class ExtensionTest extends TestCase
         $this->assertNull($this->read($this->built(), 'apiKey'));
     }
 
+    public function testItsOptionsAreTheBundles(): void
+    {
+        $broker = $this->buildRemoteService(new WexampleSymfonyRemoteMarketBrokerKrakenExtension(), KrakenBroker::class, ['options' => ['timeout' => 20]]);
+
+        $this->assertEquals(new ClientOptions(timeout: 20), $this->read($broker, 'options'));
+    }
+
     private function built(): KrakenBroker
     {
-        $container = new ContainerBuilder();
-        (new WexampleSymfonyRemoteMarketBrokerKrakenExtension())->load([], $container);
-        $container->getDefinition(KrakenBroker::class)->setPublic(true);
-        $container->compile(true);
-
-        return $container->get(KrakenBroker::class);
+        return $this->buildRemoteService(new WexampleSymfonyRemoteMarketBrokerKrakenExtension(), KrakenBroker::class);
     }
 
     private function read(object $broker, string $property): mixed

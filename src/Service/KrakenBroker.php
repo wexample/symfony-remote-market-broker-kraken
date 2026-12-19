@@ -4,10 +4,11 @@ namespace Wexample\SymfonyRemoteMarketBrokerKraken\Service;
 
 use DateTimeImmutable;
 use DateTimeInterface;
-use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Symfony\Contracts\HttpClient\ResponseInterface;
+use Wexample\PhpApi\Common\ClientOptions;
 use Wexample\PhpRemote\Class\RemoteStatus;
-use Wexample\PhpRemote\Interface\RemoteInterface;
+use Wexample\SymfonyRemoteMarketBroker\Class\AbstractHttpBroker;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountBalance;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountFill;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountTransfer;
@@ -53,8 +54,12 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\TransferReaderInterface;
  * A private request is a POST carrying a nonce, signed with the key's private
  * key: HMAC-SHA512 of the path and the SHA-256 of the nonce and the body.
  */
-class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, CandleReaderInterface, MarketListReaderInterface, RemoteInterface
+class KrakenBroker extends AbstractHttpBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, CandleReaderInterface, MarketListReaderInterface
 {
+    public const string NAME = 'kraken';
+
+    public const string KEY = 'market_broker_kraken';
+
     public const string DEFAULT_URL = 'https://api.kraken.com';
 
     /** What its worth is counted in, as Kraken names the dollar. */
@@ -96,21 +101,23 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
     private const array CANDLE_FIELDS = ['time', 'open', 'high', 'low', 'close', 'vwap', 'volume', 'count'];
 
     public function __construct(
-        private readonly ?HttpClientInterface $httpClient = null,
+        HttpClientInterface $httpClient,
         private readonly string $url = self::DEFAULT_URL,
         private readonly ?string $apiKey = null,
         private readonly ?string $apiSecret = null,
+        ClientOptions $options = new ClientOptions(),
     ) {
+        parent::__construct($httpClient, $options);
     }
 
     public function getName(): string
     {
-        return 'kraken';
+        return self::NAME;
     }
 
     public function getKey(): string
     {
-        return 'market_broker_kraken';
+        return self::KEY;
     }
 
     public function getLabel(): string
@@ -132,14 +139,23 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
         );
     }
 
-    public function checkStatus(): RemoteStatus
+    protected function probe(): RemoteStatus
     {
-        if (! $this->isConfigured()) {
-            return RemoteStatus::unconfigured('No Kraken API key or private key: markets and prices only.');
-        }
         $this->signed('/0/private/Balance');
 
         return RemoteStatus::up();
+    }
+
+    protected function getUnconfiguredReason(): ?string
+    {
+        return '' === (string) $this->apiKey || '' === (string) $this->apiSecret
+            ? 'No Kraken API key or private key: markets and prices only.'
+            : null;
+    }
+
+    protected function getTitle(): string
+    {
+        return 'Kraken';
     }
 
     public function readBalance(): AccountBalance
@@ -425,7 +441,7 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
         string $path,
         array $query = []
     ): array {
-        return $this->request('GET', $path, ['query' => $query]);
+        return $this->ask('GET', $path, ['query' => $query]);
     }
 
     /**
@@ -448,36 +464,33 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
         $text = http_build_query($body);
         $signature = hash_hmac('sha512', $path.hash('sha256', $body['nonce'].$text, true), (string) base64_decode((string) $this->apiSecret, true), true);
 
-        return $this->request('POST', $path, [
+        return $this->ask('POST', $path, [
             'body' => $text,
             'headers' => ['API-Key' => (string) $this->apiKey, 'API-Sign' => base64_encode($signature), 'Content-Type' => 'application/x-www-form-urlencoded'],
         ]);
     }
 
     /**
+     * The `result` of an answer; an `error` it names is a refusal, under any status.
+     *
      * @param array<string, mixed> $options
      *
      * @return array<mixed>
      */
-    private function request(
+    private function ask(
         string $method,
         string $path,
         array $options
     ): array {
-        if (null === $this->httpClient) {
-            throw new BrokerException('Kraken cannot be asked: no HTTP client.');
-        }
+        return $this->request($method, rtrim($this->url, '/').$path, $options, static function (ResponseInterface $response) use ($path): array {
+            $answer = $response->toArray(false);
 
-        try {
-            $answer = $this->httpClient->request($method, rtrim($this->url, '/').$path, $options)->toArray(false);
-        } catch (ExceptionInterface $exception) {
-            throw new BrokerException('Kraken is out of reach: '.$exception->getMessage(), 0, $exception);
-        }
-        if ($answer['error'] ?? []) {
-            throw new BrokerException(sprintf('Kraken refused %s: %s', $path, implode(', ', (array) $answer['error'])));
-        }
+            if ($answer['error'] ?? []) {
+                throw new BrokerException(sprintf('Kraken refused %s: %s', $path, implode(', ', (array) $answer['error'])));
+            }
 
-        return $answer['result'] ?? [];
+            return $answer['result'] ?? [];
+        });
     }
 
     /**
@@ -490,10 +503,5 @@ class KrakenBroker implements CapabilityReaderInterface, AccountBalanceReaderInt
         [$fraction, $seconds] = explode(' ', microtime());
 
         return $seconds.substr($fraction, 2, 6).'000';
-    }
-
-    private function isConfigured(): bool
-    {
-        return null !== $this->httpClient && '' !== (string) $this->apiKey && '' !== (string) $this->apiSecret;
     }
 }

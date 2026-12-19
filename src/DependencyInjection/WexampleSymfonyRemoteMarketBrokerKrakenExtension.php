@@ -4,6 +4,8 @@ namespace Wexample\SymfonyRemoteMarketBrokerKraken\DependencyInjection;
 
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Wexample\SymfonyHelpers\DependencyInjection\AbstractWexampleSymfonyExtension;
+use Wexample\SymfonyRemote\Helper\ClientOptionsConfigHelper;
+use Wexample\SymfonyRemoteMarketBrokerKraken\Service\KrakenBroker;
 
 class WexampleSymfonyRemoteMarketBrokerKrakenExtension extends AbstractWexampleSymfonyExtension
 {
@@ -20,5 +22,8 @@ class WexampleSymfonyRemoteMarketBrokerKrakenExtension extends AbstractWexampleS
             __DIR__,
             $container
         );
+
+        $container->getDefinition(KrakenBroker::class)
+            ->setArgument('$options', ClientOptionsConfigHelper::createDefinition($config['options']));
     }
 }

@@ -6,7 +6,10 @@ use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Wexample\PhpApi\Common\ClientOptions;
 use Wexample\PhpRemote\Enum\RemoteState;
+use Wexample\SymfonyRemote\Tests\Traits\TestCase\RemoteTestCaseTrait;
 use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
 use Wexample\SymfonyRemoteMarketBroker\Enum\TransferDirection;
@@ -16,6 +19,30 @@ use Wexample\SymfonyRemoteMarketBrokerKraken\Service\KrakenBroker;
 
 class KrakenBrokerTest extends TestCase
 {
+    use RemoteTestCaseTrait;
+
+    public function testItFollowsTheNormOfTheRemotes(): void
+    {
+        $build = static fn (HttpClientInterface $client): KrakenBroker => new KrakenBroker($client, KrakenBroker::DEFAULT_URL, 'key', self::SECRET, new ClientOptions(retries: 3, retryDelay: 30));
+
+        $this->assertRemoteIsNamed($build(new MockHttpClient([])));
+        $this->assertRemoteChecksOnce($build);
+        $this->assertRemoteReadsUnconfigured(static fn (HttpClientInterface $client): KrakenBroker => new KrakenBroker($client));
+    }
+
+    public function testAServerOutOfReachIsABrokerException(): void
+    {
+        $broker = new KrakenBroker(new MockHttpClient(new MockResponse('', ['error' => 'Could not resolve host'])), KrakenBroker::DEFAULT_URL, 'key', self::SECRET);
+
+        try {
+            $broker->readBalance();
+            $this->fail('No exception.');
+        } catch (BrokerException $exception) {
+            $this->assertNotInstanceOf(BrokerNotConfiguredException::class, $exception);
+            $this->assertSame('Kraken is out of reach: Could not resolve host', $exception->getMessage());
+        }
+    }
+
     /** The private key of the tests, base64 as Kraken gives one. */
     private const string SECRET = 'c2VjcmV0LWtleQ==';
 
