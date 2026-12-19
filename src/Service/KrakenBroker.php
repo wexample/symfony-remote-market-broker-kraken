@@ -153,6 +153,14 @@ class KrakenBroker extends AbstractHttpBroker implements CapabilityReaderInterfa
             : null;
     }
 
+    /**
+     * Sent as headers only; named for an answer that would quote them.
+     */
+    protected function getSecrets(): array
+    {
+        return [$this->apiKey, $this->apiSecret];
+    }
+
     protected function getTitle(): string
     {
         return 'Kraken';
